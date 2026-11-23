@@ -513,7 +513,17 @@ function connectRealtime(){
     // إبقاء السوكت حي أطول
     upgrade:true
   });
-  S.socket.on('connect',()=>{
+  
+  S.socket.on('connect_error',(err)=>{
+    console.warn('connect_error', err);
+    toast('⚠️','فشل الاتصال بالسيرفر: '+(err&&err.message?err.message:'network'));
+    const btn=$('#benter');
+    if(btn){ btn.disabled=false; btn.textContent='ادخل الريلم'; }
+  });
+  S.socket.io.on('reconnect_attempt',()=>{
+    if(!S.joined) toast('🔄','إعادة محاولة الاتصال...');
+  });
+S.socket.on('connect',()=>{
     S.socket.emit('user:join',{name:S.nick,av:S.av});
     startHeartbeat();
     if(S.joined){
@@ -541,9 +551,17 @@ function connectRealtime(){
       // متقفلش المكالمة — السوكت هيرجع لوحده
     }
   });
-  S.socket.on('user:error',m=>{ $('#nerr').textContent=m; $('#nerr').classList.add('on'); });
+  S.socket.on('user:error',m=>{
+    $('#nerr').textContent=m; $('#nerr').classList.add('on');
+    toast('⚠️', m||'خطأ من السيرفر');
+    const btn=$('#benter');
+    if(btn){ btn.disabled=false; btn.textContent='ادخل الريلم'; }
+    if(S._joinTimer){ clearTimeout(S._joinTimer); S._joinTimer=null; }
+  });
   S.socket.on('user:joined',()=>{
-    S.joined=true; $('#mn').textContent=S.nick; $('#mav').textContent=S.av;
+    S.joined=true;
+    if(S._joinTimer){ clearTimeout(S._joinTimer); S._joinTimer=null; }
+    $('#mn').textContent=S.nick; $('#mav').textContent=S.av;
     $('#entry').style.display='none'; $('#app').classList.add('on');
     toast('✨','أهلاً يا '+S.nick);
   });
@@ -631,7 +649,22 @@ function addFriend(u){
 }
 async function enter(){
   const n=$('#nick').value.trim().slice(0,16); if(n.length<2) return;
-  S.nick=n; await requestPerms(); connectRealtime();
+  S.nick=n;
+  const btn=$('#benter');
+  if(btn){ btn.disabled=true; btn.textContent='جاري الدخول...'; }
+  try{
+    await requestPerms();
+  }catch(e){}
+  toast('🔄','بيتصل بالسيرفر...');
+  connectRealtime();
+  // لو مفيش رد خلال 12 ثانية
+  if(S._joinTimer) clearTimeout(S._joinTimer);
+  S._joinTimer=setTimeout(()=>{
+    if(!S.joined){
+      toast('⚠️','السيرفر مش بيرد — جرّب تاني أو غيّر النت');
+      if(btn){ btn.disabled=false; btn.textContent='ادخل الريلم'; }
+    }
+  },12000);
 }
 function renderFriends(){
   const q=($('#fsearch').value||'').toLowerCase();
