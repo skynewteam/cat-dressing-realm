@@ -257,7 +257,8 @@ html,body{height:100%;overflow:hidden;font-family:var(--f);color:var(--text);use
   #videofloat.expanded{width:min(96vw,640px);right:auto;transform:none}
 }
 </style>
-<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"
+  onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.8.1/socket.io.min.js';"></script>
 </head>
 <body>
 <div class="world"></div>
@@ -392,7 +393,7 @@ const S = {
   muted:false, deaf:false, camOn:true, sharing:false, noiseOn:true,
   videoMini:false, joined:false, heartbeat:null, makingOffer:false,
   remoteAudioCtx:null, _remoteAudioNodes:null, _screenAudioSender:null, _prevMic:null,
-  facing:'user', remoteVol:1
+  facing:'user', remoteVol:1, _forceRelay:false, _relayTried:false
 };
 const AVS = ['🌸','🌺','🌷','🌼','🐱','😺','😸','🌿','🦋','☀️'];
 const $ = s => document.querySelector(s);
@@ -503,15 +504,16 @@ async function requestPerms(){
 function connectRealtime(){
   if(S.socket){ try{ S.socket.removeAllListeners(); S.socket.disconnect(); }catch(e){} }
   S.socket=io(SERVER_URL,{
-    transports:['websocket','polling'],
+    // polling الأول أهم على Vercel/الموبايل — websocket أحيانًا بيتعلق
+    transports:['polling','websocket'],
     reconnection:true,
     reconnectionAttempts:Infinity,
-    reconnectionDelay:500,
-    reconnectionDelayMax:3000,
-    timeout:20000,
+    reconnectionDelay:800,
+    reconnectionDelayMax:5000,
+    timeout:15000,
     forceNew:true,
-    // إبقاء السوكت حي أطول
-    upgrade:true
+    upgrade:true,
+    rememberUpgrade:false
   });
   
   S.socket.on('connect_error',(err)=>{
@@ -524,6 +526,8 @@ function connectRealtime(){
     if(!S.joined) toast('🔄','إعادة محاولة الاتصال...');
   });
 S.socket.on('connect',()=>{
+    console.log('socket connected', S.socket.id);
+    toast('🔗','اتوصل بالسيرفر...');
     S.socket.emit('user:join',{name:S.nick,av:S.av});
     startHeartbeat();
     if(S.joined){
@@ -648,23 +652,28 @@ function addFriend(u){
   renderFriends();
 }
 async function enter(){
-  const n=$('#nick').value.trim().slice(0,16); if(n.length<2) return;
+  // اسم نظيف: شيل المسافات الزيادة
+  let n=($('#nick').value||'').trim().replace(/\s+/g,' ').slice(0,16);
+  if(n.length<2){ toast('⚠️','اكتب اسم أطول شوية'); return; }
   S.nick=n;
   const btn=$('#benter');
   if(btn){ btn.disabled=true; btn.textContent='جاري الدخول...'; }
-  try{
-    await requestPerms();
-  }catch(e){}
+  $('#nerr').classList.remove('on');
+  try{ await requestPerms(); }catch(e){}
   toast('🔄','بيتصل بالسيرفر...');
-  connectRealtime();
-  // لو مفيش رد خلال 12 ثانية
+  try{ connectRealtime(); }catch(e){
+    toast('⚠️','خطأ: '+(e&&e.message?e.message:e));
+    if(btn){ btn.disabled=false; btn.textContent='ادخل الريلم'; }
+    return;
+  }
   if(S._joinTimer) clearTimeout(S._joinTimer);
   S._joinTimer=setTimeout(()=>{
     if(!S.joined){
-      toast('⚠️','السيرفر مش بيرد — جرّب تاني أو غيّر النت');
+      toast('⚠️','السيرفر مش بيرد — اضغط تاني أو جرّب اسم أبسط زي cat1');
       if(btn){ btn.disabled=false; btn.textContent='ادخل الريلم'; }
+      try{ if(S.socket) S.socket.connect(); }catch(e){}
     }
-  },12000);
+  },10000);
 }
 function renderFriends(){
   const q=($('#fsearch').value||'').toLowerCase();
@@ -1114,8 +1123,8 @@ async function preparePeer(){
     }else if(ice==='checking'){
       if($('#vstatus')) $('#vstatus').textContent='بيربط...';
     }else if(ice==='failed' || ice==='disconnected'){
-      if($('#vstatus')) $('#vstatus').textContent='شبكة ضعيفة...';
-      // محاولة ice restart هادية
+      if($('#vstatus')) $('#vstatus').textContent = ice==='failed' ? 'فشل الربط — إعادة...' : 'شبكة ضعيفة...';
+      // 1) ICE restart
       if(!S._iceOnce && ice==='failed'){
         S._iceOnce = true;
         setTimeout(async()=>{
@@ -1126,7 +1135,37 @@ async function preparePeer(){
             await S.pc.setLocalDescription(offer);
             if(S.socket) S.socket.emit('call:offer',{to:S.callWith,sdp:S.pc.localDescription});
           }catch(e){}
-        }, 1500);
+        }, 1200);
+      }
+      // 2) مع VPN: أعد الاتصال إجباري عبر TURN فقط (relay)
+      if(ice==='failed' && !S._relayTried){
+        S._relayTried = true;
+        setTimeout(async()=>{
+          try{
+            if(!S.callWith || !S.socket) return;
+            toast('🔄','تجربة اتصال VPN (TURN)...');
+            if($('#vstatus')) $('#vstatus').textContent='وضع VPN...';
+            S._forceRelay = true;
+            // اقفل الـ PC القديم من غير hangup
+            const peer = S.callWith;
+            const wasMuted = S.muted, wasDeaf = S.deaf, wasCam = S.camOn;
+            if(S.pc){ try{S.pc.close()}catch(e){} S.pc=null; }
+            S._iceOnce = false;
+            await preparePeer();
+            S.muted = wasMuted; S.deaf = wasDeaf; S.camOn = wasCam;
+            if(S.localStream){
+              S.localStream.getAudioTracks().forEach(tr=>tr.enabled=!S.muted);
+              S.localStream.getVideoTracks().forEach(tr=>tr.enabled=S.camOn);
+            }
+            updateBtns();
+            const offer = await S.pc.createOffer();
+            await S.pc.setLocalDescription(offer);
+            S.socket.emit('call:offer',{to:peer,sdp:S.pc.localDescription});
+          }catch(e){
+            console.warn('relay retry', e);
+            toast('⚠️','فشل حتى مع VPN — جربوا نفس نوع الشبكة');
+          }
+        }, 3500);
       }
     }
   };
@@ -1342,7 +1381,7 @@ function cleanupCall(notify){
   hideCallUI();
   S.callWith=null; S.incomingFrom=null;
   S.muted=false; S.deaf=false; S.camOn=true; S.sharing=false; S.makingOffer=false;
-  S.facing='user'; S.remoteVol=1; S._isGroup=false; S._groupQueue=null; if(S._iceRetry){clearTimeout(S._iceRetry);S._iceRetry=null;} if(S._failRetry){clearTimeout(S._failRetry);S._failRetry=null;}
+  S.facing='user'; S._forceRelay=false; S._relayTried=false; S._iceOnce=false; S.remoteVol=1; S._isGroup=false; S._groupQueue=null; if(S._iceRetry){clearTimeout(S._iceRetry);S._iceRetry=null;} if(S._failRetry){clearTimeout(S._failRetry);S._failRetry=null;}
   $('#incoming').classList.remove('on');
 }
 function updateBtns(){
