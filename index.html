@@ -503,24 +503,46 @@ async function requestPerms(){
 }
 function connectRealtime(){
   if(S.socket){ try{ S.socket.removeAllListeners(); S.socket.disconnect(); }catch(e){} }
+  // تدوير وسائل النقل عشان الـ VPN (Proton)
+  if(S._transportMode==null) S._transportMode = 0; // 0=ws+poll, 1=ws only, 2=poll only
+  const transportSets = [
+    ['websocket','polling'],
+    ['websocket'],
+    ['polling']
+  ];
+  const transports = transportSets[S._transportMode % 3];
   S.socket=io(SERVER_URL,{
-    // polling الأول أهم على Vercel/الموبايل — websocket أحيانًا بيتعلق
-    transports:['polling','websocket'],
+    transports: transports,
     reconnection:true,
-    reconnectionAttempts:Infinity,
-    reconnectionDelay:800,
-    reconnectionDelayMax:5000,
-    timeout:15000,
+    reconnectionAttempts:8,
+    reconnectionDelay:1200,
+    reconnectionDelayMax:7000,
+    timeout:25000,
     forceNew:true,
-    upgrade:true,
-    rememberUpgrade:false
+    upgrade: transports.length>1,
+    rememberUpgrade:false,
+    withCredentials:false,
+    autoConnect:true
   });
-  
+
   S.socket.on('connect_error',(err)=>{
-    console.warn('connect_error', err);
-    toast('⚠️','فشل الاتصال بالسيرفر: '+(err&&err.message?err.message:'network'));
+    console.warn('connect_error', err, 'mode', S._transportMode, transports);
+    const msg = (err && err.message) ? err.message : 'network';
+    // بدّل طريقة الاتصال وجرب تاني
+    S._transportMode = (S._transportMode + 1) % 3;
     const btn=$('#benter');
-    if(btn){ btn.disabled=false; btn.textContent='ادخل الريلم'; }
+    if(S._transportMode === 0){
+      // لفّينا على كل الطرق
+      toast('⚠️','فشل الاتصال بالسيرفر ('+msg+') — غيّر سيرفر Proton وجرب');
+      if(btn){ btn.disabled=false; btn.textContent='ادخل الريلم'; }
+    } else {
+      toast('🔄','فشل ('+msg+') — تجربة طريقة تانية...');
+      setTimeout(()=>{
+        if(!S.joined){
+          try{ connectRealtime(); }catch(e){}
+        }
+      }, 1500);
+    }
   });
   S.socket.io.on('reconnect_attempt',()=>{
     if(!S.joined) toast('🔄','إعادة محاولة الاتصال...');
@@ -564,6 +586,7 @@ S.socket.on('connect',()=>{
   });
   S.socket.on('user:joined',()=>{
     S.joined=true;
+    S._transportMode = 0;
     if(S._joinTimer){ clearTimeout(S._joinTimer); S._joinTimer=null; }
     $('#mn').textContent=S.nick; $('#mav').textContent=S.av;
     $('#entry').style.display='none'; $('#app').classList.add('on');
@@ -1122,6 +1145,31 @@ async function preparePeer(){
       forceRemoteAudioPlay();
     }else if(ice==='checking'){
       if($('#vstatus')) $('#vstatus').textContent='بيربط...';
+      // لو فضل checking مع VPN → حوّل لـ TURN
+      if(!S._relayTried && !S._checkTimer){
+        S._checkTimer = setTimeout(()=>{
+          S._checkTimer = null;
+          if(S.pc && (S.pc.iceConnectionState==='checking' || S.pc.iceConnectionState==='disconnected')){
+            if(!S._relayTried){
+              S._relayTried = true;
+              S._forceRelay = true;
+              toast('🔄','الاتصال بطيء — وضع VPN...');
+              (async()=>{
+                try{
+                  const peer = S.callWith;
+                  if(!peer) return;
+                  if(S.pc){ try{S.pc.close()}catch(e){} S.pc=null; }
+                  S._iceOnce = false;
+                  await preparePeer();
+                  const offer = await S.pc.createOffer();
+                  await S.pc.setLocalDescription(offer);
+                  if(S.socket) S.socket.emit('call:offer',{to:peer,sdp:S.pc.localDescription});
+                }catch(e){ console.warn(e); }
+              })();
+            }
+          }
+        }, 8000);
+      }
     }else if(ice==='failed' || ice==='disconnected'){
       if($('#vstatus')) $('#vstatus').textContent = ice==='failed' ? 'فشل الربط — إعادة...' : 'شبكة ضعيفة...';
       // 1) ICE restart
